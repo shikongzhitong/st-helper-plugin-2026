@@ -1,0 +1,14 @@
+{
+  "display_name": "确定性数值状态机",
+  "js": "index.js",
+  "css": "style.css",
+  "author": "DeepSeek Harness",
+  "version": "1.0.0",
+  "minimum_client_version": "1.18.0",
+  "loading_order": 100,
+  "auto_update": false,
+  "hooks": {
+    "activate": "onActivate",
+    "disable": "onDisable"
+  }
+}

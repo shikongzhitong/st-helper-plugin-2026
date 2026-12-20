@@ -1,6 +1,7 @@
 {
   "display_name": "情欲递进数值引擎",
   "js": "index.js",
+  "css": "style.css",
   "author": "DeepSeek Harness",
   "version": "2.0.0",
   "minimum_client_version": "1.18.0",

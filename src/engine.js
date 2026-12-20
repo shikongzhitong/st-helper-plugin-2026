@@ -1,725 +1,132 @@
-import { BUFF_IDS, WEAK_IDS } from './constants.js';
-import { cloneJson, getValues } from './config.js';
-import { computeGain, normalizeAppliedBuffs } from './calc.js';
-import {
-  extractMarkers,
-  isBuffIdToken,
-  isGenericMention,
-  isReservedSlotLike,
-  isSlotAlias,
-  parseActionTier,
-  parseBuff5Mode,
-  parseBuffId,
-  parseBuffOp,
-  parseToggle,
-  parseWeakId,
-} from './markers.js';
-import { createRngState, drawFactor } from './prng.js';
-import { emptyLastResult } from './result.js';
-
-const BUFF_SET = new Set(BUFF_IDS);
-const WEAK_SET = new Set(WEAK_IDS);
-
-export function warning(code, message) {
-  return { code, message };
+import { ACTIONS, AREAS, ARTIFACT_LABELS, BUFF_BINDINGS, BUFFS, BUFF_LABELS, DEFAULTS, FIXED_SCALE, STATE_LABELS, STATES, TIERS, WEAK_LABELS, WEAK_RATES } from './constants.js';
+import { actionTier, buff5Mode, buffId, directiveText, extractMarkers, toggle, weakId } from './markers.js';
+const clone = x => JSON.parse(JSON.stringify(x));
+const floor = n => Math.max(0, Math.floor(n));
+const warn = (code, message) => ({ code, message });
+export function hash32(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h >>> 0; }
+export function createState() { return { schemaVersion: 1, round: 0, battle_count: 0, roster: [], last_event: 'init', warnings: [], settled: [] }; }
+export function createCharacter(name) {
+  return { name, state: 'calm', area: 'normal', frozen: false, progress: 0, orgasmCount: 0, squirtCount: 0, battleTriggers: { orgasm: 0, squirt: 0, incontinence: 0 }, buffs: {}, buff5Mode: 'none', skill: { active: false, stored: 0, heldRounds: 0 }, artifacts: { aphrodisiac: false, womb_tattoo: false }, gagActive: false, ahegaoActive: false, lastAhegao: false, ahegaoCount: 0, s: 0, k: 50, last: { event: 'init', gain: 0, sequence: [], released: 0, artifactsApplied: [], multiplier: 100 } };
 }
-
-export function calculateK(battleCount, config) {
-  const values = getValues(config);
-  const raw = values.kStart + values.kStep * Math.max(0, battleCount);
-  return Math.min(values.kCap, raw);
+export function kValue(count, cfg = DEFAULTS) { return Math.min(100, 50 + 50 * Math.max(0, count)); }
+function buffWeakBonus(adjusted, hit) { return hit ? floor(adjusted * WEAK_RATES[hit] / 100) : 0; }
+export function computeGain(c, action, hit, cfg = DEFAULTS) {
+  const mod = c.k + c.s;
+  let actionAdjusted = floor(ACTIONS[action] * (1 + mod / 100));
+  let combat = Math.min(cfg.capCombat, actionAdjusted);
+  let weak = hit ? floor(actionAdjusted * WEAK_RATES[hit] / 100) : 0;
+  let buffRaw = 0, terms = [];
+  for (const id of BUFFS) {
+    const tier = c.buffs[id]; if (!tier) continue;
+    let adjusted = floor(TIERS[tier] * (1 + mod / 100));
+    let wr = 0;
+    if (hit && (BUFF_BINDINGS[id].includes(hit) || (id === 'buff5' && c.buff5Mode === 'weak'))) { wr = WEAK_RATES[hit]; weak += floor(adjusted * wr / 100); }
+    if (id === 'buff5' && c.buff5Mode === 'body') adjusted += cfg.buff5Body;
+    buffRaw += adjusted; terms.push({ id, tier, adjusted, weakRate: wr });
+  }
+  combat = Math.min(cfg.capCombat, combat); weak = Math.min(cfg.capWeak, weak); buffRaw = Math.min(cfg.capBuff, buffRaw);
+  let subtotal = Math.min(cfg.capTotal, combat + weak + buffRaw);
+  // Deterministic local variation: independent of ahegao stream, bounded -5%..+5%.
+  const variation = 950 + (hash32(`${cfg.seed}|gain|${c.name}|${c.battle_count}|${c.s}|${c.k}`) % 101);
+  subtotal = floor(subtotal * variation / 1000);
+  const applied = [];
+  for (const id of ['aphrodisiac', 'womb_tattoo']) if (c.artifacts[id]) applied.push(id);
+  const multiplier = applied.length ? applied.reduce((n, id) => n + (id === 'aphrodisiac' ? cfg.aphrodisiacMultiplier : cfg.wombTattooMultiplier), 0) : 100;
+  const gain = floor(subtotal * multiplier / 100);
+  return { gain, subtotal, variation, terms, applied, multiplier, combat, weak, buff: buffRaw };
 }
-
-function emptySkill() {
-  return { active: false, storedN: 0, storedStreak3: 0 };
+function clearCycle(c) { c.orgasmCount = 0; c.squirtCount = 0; c.area = 'normal'; }
+function releaseOne(c, cfg) {
+  if (c.orgasmCount < cfg.orgasmsToSquirt) { c.orgasmCount++; c.state = 'orgasm'; c.area = 'pre_orgasm'; return 'orgasm'; }
+  if (c.squirtCount < cfg.squirtsToIncontinence) { c.squirtCount++; c.state = 'squirt'; c.area = 'pre_orgasm'; return 'squirt'; }
+  c.state = 'incontinence'; c.area = 'pre_orgasm'; clearCycle(c); return 'incontinence';
 }
-
-export function createCharacter(name, options = {}) {
-  const { config, battleCount = 0, epoch = 1, round = 0 } = options;
-  return {
-    name,
-    s: 0,
-    k: calculateK(battleCount, config),
-    area: 'A',
-    state: 1,
-    phase: 1,
-    value: 0,
-    d: getValues(config).retentionStart,
-    marks: { m1: 0, m2: 0, m3: 0 },
-    consecutive3: 0,
-    pending4: false,
-    triggers: { 2: 0, 3: 0, 4: 0 },
-    buffs: [],
-    buff5Mode: 'none',
-    skill: emptySkill(),
-    artifactActive: false,
-    frozen: false,
-    rng: createRngState(config, name, battleCount, epoch, round),
-    lastResult: emptyLastResult('init', { output: 1, phase: 1 }),
-  };
-}
-
-export function createInitialState() {
-  return {
-    schemaVersion: 1,
-    round: 0,
-    nextRngEpoch: 1,
-    roster: [],
-    lastWarnings: [],
-    settledKeys: [],
-  };
-}
-
-function emptyDirective() {
-  return {
-    actionTier: null,
-    buffOps: [],
-    weakHit: null,
-    skillUse: false,
-    skillEnd: false,
-    artifactUse: false,
-    artifactEnd: false,
-  };
-}
-
-function applyBuffArguments(directive, args, warnings, targetName) {
-  if (args.length === 0) {
-    warnings.push(warning('BUFF_ID_INVALID', `${targetName} 的 BUFF 标记缺少 buff 编号，本轮忽略。`));
-    return;
+export function settleRound(stateInput, input, cfg = DEFAULTS) {
+  cfg = { ...DEFAULTS, ...cfg };
+  const s = clone(stateInput), warnings = [], seq = [];
+  s.round++; s.warnings = []; s.last_event = 'idle';
+  const markers = extractMarkers(directiveText(input.text));
+  if (!markers.length) warnings.push(warn('NO_DIRECTIVE', '未找到数值指令；本轮不结算，不自动累加。'));
+  const idle = markers.some(m => m.tag === 'IDLE');
+  const battleEnd = markers.some(m => m.tag === 'BATTLE_END');
+  const ds = new Map(); const getD = n => { if (!ds.has(n)) ds.set(n, { action: null, hit: null, ops: [], skillUse: false, skillEnd: false, gag: null, artifacts: [] }); return ds.get(n); };
+  const find = n => s.roster.find(c => c.name === n);
+  const touch = n => { let c = find(n); if (!c) { if (s.roster.length >= 2) s.roster.shift(); c = createCharacter(n); c.k = kValue(s.battle_count, cfg); s.roster.push(c); } getD(n); return c; };
+  for (const m of markers) {
+    if (m.tag === 'IDLE' || m.tag === 'BATTLE_END') continue;
+    const a = m.tokens;
+    if (m.tag === 'ROUND') { for (const n of a) if (n !== 'ALL') touch(n); else for (const c of s.roster) getD(c.name); continue; }
+    if (m.tag === 'ACTION') { if (a[0] === 'ALL') { for (const c of s.roster) getD(c.name).action = actionTier(a[1]); } else { touch(a[0]).last; const d = getD(a[0]); d.action = actionTier(a[1]); if (!d.action) warnings.push(warn('ACTION_INVALID', `${a[0]} 动作档非法。`)); } continue; }
+    if (m.tag === 'WEAK_HIT') { const c = touch(a[0]); const w = weakId(a[1]); if (w) getD(c.name).hit = w; else warnings.push(warn('WEAK_INVALID', `${a[0]} 的弱点只能是 A1/C3/D4/E5/F6。`)); continue; }
+    if (m.tag === 'BUFF') { const c = touch(a[0]); const id = buffId(a[1]); if (!id) { warnings.push(warn('BUFF_INVALID', `${a[0]} 的Buff不存在；buff2已合并到buff1。`)); continue; } const op = toggle(a[2]); if (!op) { warnings.push(warn('BUFF_OP_INVALID', `${a[0]} 的Buff操作非法。`)); continue; } let tier = 2; if (op === 'use') { if (a[3] === '1' || a[3] === '2' || a[3] === '3') tier = Number(a[3]); else warnings.push(warn('BUFF_TIER_DEFAULT', `${a[0]} ${id} 未给合法档位，暂按2。`)); } getD(c.name).ops.push({ id, op, tier }); continue; }
+    if (m.tag === 'BUFF5') { const c = touch(a[0]); const mode = buff5Mode(a[1]); if (!mode) { warnings.push(warn('BUFF5_MODE_INVALID', `${a[0]} buff5路线只能是weak/body。`)); continue; } getD(c.name).ops.push({ id: 'buff5', op: 'mode', mode }); continue; }
+    if (m.tag === 'SKILL') { const c = touch(a[0]); const op = toggle(a[1]); if (op === 'use') getD(c.name).skillUse = true; else if (op === 'end') getD(c.name).skillEnd = true; else warnings.push(warn('SKILL_OP_INVALID', `${a[0]} 的技能操作非法。`)); continue; }
+    if (m.tag === 'GAG') { const c = touch(a[0]); const v = String(a[1]).toLowerCase(); if (v === 'on' || v === 'off') getD(c.name).gag = v; else warnings.push(warn('GAG_OP_INVALID', `${a[0]} 的口球操作只能是on/off。`)); continue; }
+    if (m.tag === 'ARTIFACT') { const c = touch(a[0]); const id = a[1], op = toggle(a[2]); if (!(id === 'aphrodisiac' || id === 'womb_tattoo') || !op) { warnings.push(warn('ARTIFACT_INVALID', `${a[0]} 的神器应为 aphrodisiac/womb_tattoo + use/end。`)); continue; } getD(c.name).artifacts.push({ id, op }); }
   }
-  const id = parseBuffId(args[0]);
-  if (!id || !BUFF_SET.has(id)) {
-    warnings.push(warning('BUFF_ID_INVALID', `${targetName} 的 buff 编号“${args[0]}”非法，本轮忽略。`));
-    return;
-  }
-  if (args.length < 2) {
-    warnings.push(warning('BUFF_OP_INVALID', `${targetName} 的 ${id} 缺少 使用/结束 指令，本轮忽略。`));
-    return;
-  }
-  const op = parseBuffOp(args.slice(1));
-  if (!op.op) {
-    warnings.push(warning('BUFF_OP_INVALID', `${targetName} 的 ${id} 操作“${args[1]}”非法，本轮忽略。`));
-    return;
-  }
-  if (op.op === 'off') {
-    directive.buffOps.push({ type: 'off', id });
-    return;
-  }
-  if (op.missingTier) {
-    warnings.push(warning('BUFF_TIER_DEFAULT', `${targetName} 的 ${id} 未写档位，按二档处理。`));
-  } else if (op.invalidTier) {
-    warnings.push(warning('BUFF_TIER_DEFAULT', `${targetName} 的 ${id} 档位非法，按二档处理。`));
-  }
-  let mode = null;
-  if (id === 'buff5' && args[2] !== undefined) {
-    mode = parseBuff5Mode(args[2]);
-    if (!mode) warnings.push(warning('BUFF5_MODE_INVALID', `${targetName} 的 buff5 目标“${args[2]}”非法，本次未启用效果。`));
-  }
-  directive.buffOps.push({ type: 'on', id, tier: op.tier, mode });
-}
-
-/**
- * Plan mentions, FIFO roster changes, and directives without touching stored state.
- * The returned roster references existing character objects or newly created ones.
- */
-function planTurn(state, input, markers, config, battleCount) {
-  const warnings = [];
-  const roster = state.roster.slice();
-  const directives = new Map();
-  const mentions = new Set();
-  const evicted = [];
-  let allExisting = false;
-  let globalWeak = null;
-  let battleEnd = false;
-  let fallback = false;
-
-  const getDirective = (character) => {
-    if (!directives.has(character)) directives.set(character, emptyDirective());
-    return directives.get(character);
-  };
-  const addCharacter = (name) => {
-    let character = roster.find((entry) => entry.name === name);
-    if (character) return character;
-    if (roster.length >= 2) {
-      const removed = roster.shift();
-      evicted.push(removed.name);
+  const activeNames = new Set(); if (idle || !markers.length) { warnings.push(warn('IDLE', '本轮无活动：不抽随机、不累加、不改变冻结或道具登记。')); }
+  else { for (const m of markers) if (m.tag === 'ROUND' || m.tag === 'ACTION' || m.tag === 'WEAK_HIT' || m.tag === 'BUFF' || m.tag === 'BUFF5' || m.tag === 'SKILL' || m.tag === 'GAG' || m.tag === 'ARTIFACT') { if (m.tokens[0] && m.tokens[0] !== 'ALL') activeNames.add(m.tokens[0]); } for (const d of ds.keys()) if (!activeNames.has(d)) activeNames.add(d); s.last_event = activeNames.size ? 'round' : 'idle'; }
+  if (s.last_event === 'round') for (const c of s.roster) {
+    if (!activeNames.has(c.name)) { c.frozen = true; c.buff5Mode = 'none'; c.last = { event: 'frozen', gain: 0, sequence: [], released: 0, artifactsApplied: [], multiplier: 100 }; continue; }
+    c.frozen = false; c.buff5Mode = 'none';
+    const d = ds.get(c.name) || { action: null, hit: null, ops: [], skillUse: false, skillEnd: false, gag: null, artifacts: [] };
+    // End of previous ahegao pulse and cooldown: a hit last settlement suppresses this settlement's roll.
+    const cooldown = c.ahegaoActive === true; c.ahegaoActive = false; c.lastAhegao = false;
+    if (d.gag === 'on') c.gagActive = true; if (d.gag === 'off') c.gagActive = false;
+    for (const op of d.ops) {
+      if (op.op === 'mode') { if (!c.buffs.buff5) c.buffs.buff5 = 2; c.buff5Mode = op.mode; }
+      else if (op.op === 'end') delete c.buffs[op.id];
+      else if (op.id === 'buff3' && c.buffs.buff6) warnings.push(warn('BUFF3_BLOCKED_BY_BUFF6', `${c.name}：buff6占位，不能同时启用buff3。`));
+      else { if (op.id === 'buff6') { delete c.buffs.buff3; warnings.push(warn('BUFF6_DOMINATES_BUFF3', `${c.name}：buff6已顶掉buff3，buff4可共存。`)); } c.buffs[op.id] = op.tier; }
     }
-    character = createCharacter(name, {
-      config,
-      battleCount,
-      epoch: state.nextRngEpoch,
-      round: state.round,
-    });
-    state.nextRngEpoch += 1;
-    roster.push(character);
-    return character;
-  };
-  const mention = (character) => {
-    mentions.add(character);
-    getDirective(character);
-    return character;
-  };
-  const resolveAlias = (token) => {
-    if (!isSlotAlias(token)) return null;
-    const index = Number(String(token).slice(-1)) - 1;
-    return roster[index] || null;
-  };
-  const resolveTarget = (token) => {
-    const alias = resolveAlias(token);
-    if (alias) return mention(alias);
-    if (isSlotAlias(token)) {
-      warnings.push(warning('TARGET_MISSING', `槽位 ${token} 尚未占用，相关标记已忽略。`));
-      return null;
-    }
-    if (isReservedSlotLike(token)) {
-      warnings.push(warning('TARGET_INVALID', `固定槽位只有 P1/P2，“${token}”不是合法目标。`));
-      return null;
-    }
-    return mention(addCharacter(token));
-  };
-  const allExistingTargets = () => {
-    if (roster.length === 0) return [];
-    allExisting = true;
-    return roster.map((character) => mention(character));
-  };
-  const currentBroadcastTargets = () => {
-    if (mentions.size > 0) return [...mentions].filter((character) => roster.includes(character));
-    return allExistingTargets();
-  };
-
-  const applyAction = (target, token) => {
-    const tier = parseActionTier(token);
-    if (tier === null) {
-      warnings.push(warning('ACTION_INVALID', `${target.name} 的动作档“${token ?? ''}”非法，按普通档处理。`));
-      return;
-    }
-    getDirective(target).actionTier = tier;
-  };
-
-  for (const marker of markers) {
-    const { tag, tokens } = marker;
-    if (tag === 'BATTLE_END') {
-      battleEnd = true;
-      continue;
-    }
-
-    if (tag === 'ROUND') {
-      if (tokens.length === 0) {
-        warnings.push(warning('ROUND_EMPTY', 'ROUND 标记没有列出角色；本轮只处理已有标记。'));
-        continue;
-      }
-      for (const token of tokens) {
-        if (isGenericMention(token)) {
-          allExisting = true;
-          for (const character of roster) mention(character);
-          continue;
-        }
-        const alias = resolveAlias(token);
-        if (alias) {
-          mention(alias);
-        } else if (isSlotAlias(token)) {
-          warnings.push(warning('TARGET_MISSING', `槽位 ${token} 尚未占用，相关提及已忽略。`));
-        } else if (isReservedSlotLike(token)) {
-          warnings.push(warning('TARGET_INVALID', `固定槽位只有 P1/P2，“${token}”不是合法字符名。`));
-        } else {
-          mention(addCharacter(token));
-        }
-      }
-      continue;
-    }
-
-    if (tag === 'ACTION') {
-      if (tokens.length === 0) {
-        warnings.push(warning('ACTION_INVALID', 'ACTION 标记为空，无法指定动作。'));
-        continue;
-      }
-      if (parseActionTier(tokens[0]) !== null) {
-        const targets = currentBroadcastTargets();
-        if (targets.length === 0) warnings.push(warning('ACTION_TARGET_MISSING', '无目标的 ACTION 标记没有可作用的已登记角色。'));
-        for (const target of targets) applyAction(target, tokens[0]);
-        continue;
-      }
-      if (tokens[0] === 'ALL' || isGenericMention(tokens[0])) {
-        const targets = allExistingTargets();
-        if (targets.length === 0) warnings.push(warning('ACTION_TARGET_MISSING', 'ALL 动作没有可作用的已登记角色。'));
-        for (const target of targets) applyAction(target, tokens[1]);
-        continue;
-      }
-      const target = resolveTarget(tokens[0]);
-      if (target) applyAction(target, tokens[1]);
-      continue;
-    }
-
-    if (tag === 'BUFF') {
-      if (tokens.length === 0) {
-        warnings.push(warning('BUFF_ID_INVALID', 'BUFF 标记为空，已忽略。'));
-        continue;
-      }
-      if (isBuffIdToken(tokens[0])) {
-        const targets = currentBroadcastTargets();
-        if (targets.length === 0) warnings.push(warning('BUFF_TARGET_MISSING', '无目标的 BUFF 标记没有可作用的已登记角色。'));
-        for (const target of targets) applyBuffArguments(getDirective(target), tokens, warnings, target.name);
-        continue;
-      }
-      const target = resolveTarget(tokens[0]);
-      if (target) applyBuffArguments(getDirective(target), tokens.slice(1), warnings, target.name);
-      continue;
-    }
-
-    if (tag === 'BUFF5') {
-      if (tokens.length === 0) {
-        warnings.push(warning('BUFF5_MODE_INVALID', 'BUFF5 标记为空，本次未启用效果。'));
-        continue;
-      }
-      const firstMode = parseBuff5Mode(tokens[0]);
-      if (firstMode) {
-        const targets = currentBroadcastTargets();
-        if (targets.length === 0) warnings.push(warning('BUFF_TARGET_MISSING', '无目标的 BUFF5 标记没有可作用的已登记角色。'));
-        for (const target of targets) getDirective(target).buffOps.push({ type: 'buff5Mode', mode: firstMode });
-        continue;
-      }
-      const target = resolveTarget(tokens[0]);
-      if (!target) continue;
-      const mode = parseBuff5Mode(tokens[1]);
-      if (!mode) {
-        warnings.push(warning('BUFF5_MODE_INVALID', `${target.name} 的 buff5 目标“${tokens[1] ?? ''}”非法，本次未启用效果。`));
-        continue;
-      }
-      getDirective(target).buffOps.push({ type: 'buff5Mode', mode });
-      continue;
-    }
-
-    if (tag === 'WEAK_HIT') {
-      if (tokens.length === 0) {
-        warnings.push(warning('WEAK_HIT_INVALID', 'WEAK_HIT 标记为空，本轮不计算弱点加成。'));
-        continue;
-      }
-      const firstWeak = parseWeakId(tokens[0]);
-      if (firstWeak) {
-        globalWeak = firstWeak;
-        for (const character of roster) mention(character);
-        continue;
-      }
-      if (tokens.length >= 2) {
-        const weak = parseWeakId(tokens[1]);
-        const target = resolveTarget(tokens[0]);
-        if (!weak) {
-          warnings.push(warning('WEAK_HIT_INVALID', `${target ? target.name : tokens[0]} 的弱点“${tokens[1]}”非法，本轮不计算弱点加成。`));
-        } else if (target) {
-          getDirective(target).weakHit = weak;
-        }
-        continue;
-      }
-      warnings.push(warning('WEAK_HIT_INVALID', `弱点“${tokens[0]}”非法，本轮不计算弱点加成。`));
-      continue;
-    }
-
-    if (tag === 'SKILL' || tag === 'ARTIFACT') {
-      const label = tag === 'SKILL' ? 'SKILL' : 'ARTIFACT';
-      let targets = [];
-      let operationToken;
-      const firstToggle = parseToggle(tokens[0]);
-      if (firstToggle) {
-        targets = currentBroadcastTargets();
-        operationToken = tokens[0];
-        if (targets.length === 0) warnings.push(warning(`${label}_TARGET_MISSING`, `无目标的 ${label} 标记没有可作用的已登记角色。`));
-      } else if (tokens.length > 0) {
-        const target = resolveTarget(tokens[0]);
-        if (target) targets = [target];
-        operationToken = tokens[1];
-      }
-      if (targets.length === 0) continue;
-      const operation = parseToggle(operationToken);
-      if (!operation) {
-        warnings.push(warning(`${label}_OP_INVALID`, `${targets.map((c) => c.name).join('、')} 的 ${label} 操作“${operationToken ?? ''}”非法，已忽略。`));
-        continue;
-      }
-      for (const target of targets) {
-        const directive = getDirective(target);
-        if (tag === 'SKILL') {
-          if (operation === 'use') directive.skillUse = true;
-          else directive.skillEnd = true;
-        } else {
-          if (operation === 'use') directive.artifactUse = true;
-          else directive.artifactEnd = true;
-        }
-      }
-    }
-  }
-
-  const hasExplicit = markers.length > 0;
-  if (!hasExplicit) {
-    fallback = true;
-    const speaker = typeof input.speakerName === 'string' ? input.speakerName.trim() : '';
-    const speakerUsable = Boolean(speaker) && !isGenericMention(speaker) && !isReservedSlotLike(speaker);
-    let targets = [];
-    if (speakerUsable) {
-      targets = [mention(addCharacter(speaker))];
-    } else if (roster.length > 0) {
-      targets = roster.filter((character) => !character.frozen);
-    }
-    if (targets.length === 0) {
-      warnings.push(warning('MISSING_MARKERS_NO_SLOT', '本轮没有可解析的标记，也没有可登记的具体角色名；未建立槽位。'));
+    for (const a of d.artifacts) c.artifacts[a.id] = a.op === 'use';
+    const wasHolding = c.skill.active;
+    if (!d.skillEnd && d.skillUse) c.skill.active = true;
+    let action = d.action || 'normal'; if (!d.action) warnings.push(warn('ACTION_DEFAULT', `${c.name}：动作档缺省按normal。`));
+    const calc = computeGain(c, action, d.hit, cfg);
+    c.progress += calc.gain;
+    let released = 0; seq.length = 0;
+    const candidate = c.progress >= cfg.threshold;
+    if (candidate) c.progress = 0;
+    const continuingHold = !d.skillEnd && d.skillUse;
+    const releaseOnEnd = d.skillEnd && (wasHolding || c.skill.stored > 0 || candidate);
+    const releaseOnOmission = wasHolding && !d.skillUse && !d.skillEnd;
+    const heldForProbability = c.skill.heldRounds;
+    if (continuingHold) {
+      c.skill.active = true;
+      if (candidate) { c.skill.stored++; c.skill.heldRounds++; warnings.push(warn('CLIMAX_STORED', `${c.name}：一次释放候选被寸止储存。`)); }
+      c.state = 'calm'; c.lastAhegao = false;
     } else {
-      warnings.push(warning('MISSING_MARKERS_DEFAULT', '本轮没有结构化标记，已有角色按普通档、无加成兜底结算。'));
-      for (const target of targets) mention(target);
-      for (const target of targets) {
-        warnings.push(warning('ACTION_DEFAULT', `${target.name} 未提供合法动作档，按普通档处理。`));
-      }
+      const pending = c.skill.stored + (candidate ? 1 : 0);
+      if ((releaseOnEnd || releaseOnOmission) && pending > 0) {
+        for (let i = 0; i < pending; i++) { const ev = releaseOne(c, cfg); seq.push(ev); c.battleTriggers[ev]++; }
+        released = pending;
+        if (releaseOnOmission) warnings.push(warn('SKILL_RELEASED_ON_OMISSION', `${c.name}：本轮未继续声明寸止，回合结束前按序释放 ${pending} 次候选。`));
+      } else if (pending > 0) {
+        const ev = releaseOne(c, cfg); seq.push(ev); c.battleTriggers[ev]++; released = 1;
+      } else c.state = 'calm';
+      c.skill = { active: false, stored: 0, heldRounds: 0 };
     }
+    // Ahegao: independent per-character deterministic pulse for the next reply.
+    if (!cooldown && c.ahegaoCount < cfg.perCharacterAhegaoMax && (c.state === 'squirt' || c.state === 'incontinence')) {
+      // Whole-battle cumulative counts; ordinary calm rounds do not reset them.
+      const heldBonusRounds = Math.min(5, Math.max(heldForProbability, c.skill.heldRounds));
+      let bps = cfg.baseAhegaoBps + cfg.holdBonusBps * heldBonusRounds + cfg.orgasmBonusBps * Math.max(0, c.orgasmCount - 1) + cfg.squirtBonusBps * c.squirtCount;
+      bps = Math.min(cfg.maxAhegaoBps, bps);
+      const roll = hash32(`${cfg.seed}|ahegao|${c.name}|${s.battle_count}|${s.round}`) % 10000;
+      if (roll < bps) { c.ahegaoActive = true; c.lastAhegao = true; c.ahegaoCount++; }
+    }
+    c.last = { event: 'round', gain: calc.gain, sequence: [...seq], released, artifactsApplied: calc.applied, multiplier: calc.multiplier, buffTerms: calc.terms, weakHit: d.hit || 'none', action, afterTotalRandom: calc.subtotal, beforeArtifacts: calc.subtotal };
   }
-
-  let active = roster.filter((character) => mentions.has(character) || allExisting);
-  if (globalWeak) {
-    if (active.length === 0 && roster.length > 0) {
-      allExisting = true;
-      active = roster.map((character) => mention(character));
+  if (battleEnd) {
+    s.battle_count++; let earnedTotal = 0;
+    for (const c of s.roster) {
+      if (c.last.event === 'battle_end') continue;
+      const t = c.battleTriggers || { orgasm: 0, squirt: 0, incontinence: 0 };
+      const earned = t.orgasm * cfg.rewardOrgasm + t.squirt * cfg.rewardSquirt + t.incontinence * cfg.rewardIncontinence;
+      c.s += earned; earnedTotal += earned; c.k = kValue(s.battle_count, cfg); c.state = 'calm'; c.area = 'normal'; c.progress = 0; c.orgasmCount = 0; c.squirtCount = 0; c.battleTriggers = { orgasm: 0, squirt: 0, incontinence: 0 }; c.buffs = {}; c.buff5Mode = 'none'; c.skill = { active: false, stored: 0, heldRounds: 0 }; c.artifacts = { aphrodisiac: false, womb_tattoo: false }; c.gagActive = false; c.ahegaoActive = false; c.lastAhegao = false; c.ahegaoCount = 0; c.frozen = false; c.last = { event: 'battle_end', gain: 0, sequence: [], released: 0, artifactsApplied: [], multiplier: 100, sEarned: earned };
     }
-    for (const character of active) {
-      const directive = getDirective(character);
-      if (directive.weakHit === null) directive.weakHit = globalWeak;
-    }
+    s.last_event = 'battle_end';
   }
-
-  if (hasExplicit) {
-    active = roster.filter((character) => mentions.has(character) || allExisting);
-    for (const character of active) {
-      const directive = getDirective(character);
-      if (directive.actionTier === null) {
-        warnings.push(warning('ACTION_DEFAULT', `${character.name} 未提供合法动作档，按普通档处理。`));
-      }
-    }
-    if (active.length === 0 && !battleEnd) {
-      warnings.push(warning('ROUND_NO_ACTIVE_CHARACTER', '本轮没有活动角色；只递增结算轮次。'));
-    }
-  }
-
-  return { roster, directives, active: new Set(active), evicted, battleEnd, fallback, hasExplicit, warnings };
+  s.warnings = warnings; return { state: s, result: { event: s.last_event, warnings, activeNames: [...activeNames], round: s.round, battleCount: s.battle_count } };
 }
-
-function applyBuffDirectives(character, ops, warnings) {
-  for (const op of ops) {
-    if (op.type === 'off') {
-      character.buffs = character.buffs.filter((entry) => entry.id !== op.id);
-      if (op.id === 'buff5') character.buff5Mode = 'none';
-      continue;
-    }
-    if (op.type === 'buff5Mode') {
-      if (!character.buffs.some((entry) => entry.id === 'buff5')) {
-        character.buffs.push({ id: 'buff5', tier: 2 });
-        warnings.push(warning('BUFF5_DEFAULT_TIER', `${character.name} 使用 buff5 前未登记档位，按二档处理。`));
-      }
-      character.buff5Mode = op.mode;
-      continue;
-    }
-    if (op.type !== 'on') continue;
-    if (op.id === 'buff4' && character.buffs.some((entry) => entry.id === 'buff6')) {
-      warnings.push(warning('BUFF4_BLOCKED_BY_BUFF6', `${character.name} 的 buff4 被已生效的 buff6 顶掉，本轮只保留 buff6。`));
-      continue;
-    }
-    if (op.id === 'buff6') {
-      character.buffs = character.buffs.filter((entry) => entry.id !== 'buff4');
-    }
-    const existing = character.buffs.find((entry) => entry.id === op.id);
-    if (existing) existing.tier = op.tier;
-    else character.buffs.push({ id: op.id, tier: op.tier });
-    if (op.id === 'buff5' && op.mode) character.buff5Mode = op.mode;
-  }
-  character.buffs.sort((a, b) => BUFF_IDS.indexOf(a.id) - BUFF_IDS.indexOf(b.id));
-}
-
-function advanceMachine(character, calc, config, skillUsing, warnings) {
-  const values = getValues(config);
-  const prevPhase = character.phase;
-  const strong = calc.intensity === 3;
-  let output = 1;
-  let sequence = [];
-  let suppressed = 'none';
-  let releasedN = 0;
-
-  const enter3 = () => {
-    character.phase = 3;
-    character.area = 'B';
-    character.value = Math.max(character.value, values.bMin);
-    character.marks.m1 = 0;
-    character.marks.m2 = 0;
-    character.consecutive3 = prevPhase === 3 ? character.consecutive3 + 1 : 1;
-    if (character.consecutive3 >= values.consecutive3N && character.marks.m3 >= values.markThreshold4) {
-      character.pending4 = true;
-    }
-    character.triggers[3] += 1;
-    output = 3;
-    sequence = [3];
-  };
-  const enter2 = (preserveB = false) => {
-    character.phase = 2;
-    character.area = preserveB ? 'B' : 'A';
-    character.value = preserveB ? Math.max(character.d, values.bMin) : character.d;
-    character.d = Math.min(values.retentionCap, character.d + values.retentionStep);
-    character.marks.m1 += 1;
-    character.pending4 = false;
-    character.consecutive3 = 0;
-    character.triggers[2] += 1;
-    output = 2;
-    sequence = [2];
-  };
-
-  if (character.pending4) {
-    character.pending4 = false;
-    character.state = 4;
-    character.phase = 4;
-    character.area = 'B';
-    character.value = Math.max(character.value, values.bMin);
-    character.marks = { m1: 0, m2: 0, m3: 0 };
-    character.consecutive3 = 0;
-    character.triggers[4] += 1;
-    output = 4;
-    sequence = [4];
-  } else {
-    if (prevPhase === 2 && strong) character.marks.m2 += 1;
-    if (prevPhase === 3 && strong) character.marks.m3 += 1;
-    if (!strong) character.consecutive3 = 0;
-
-    const directAfter2 = prevPhase === 2 && strong
-      && (character.marks.m1 >= values.markThreshold3 || character.marks.m2 >= values.markThreshold3);
-    const directAfter3 = prevPhase === 3 && strong
-      && (character.marks.m3 >= values.markThreshold4 || character.marks.m2 >= values.markThreshold4);
-    const fallbackAfter3 = prevPhase === 3 && !strong;
-
-    if (directAfter2 || directAfter3) {
-      enter3();
-    } else if (fallbackAfter3) {
-      // A weak/normal interruption of an active-3 chain falls back to a real 2
-      // while retaining the B area and its minimum value.
-      enter2(true);
-    } else if (character.value >= values.thresholdT) {
-      if (character.marks.m1 >= values.markThreshold3 || character.marks.m2 >= values.markThreshold3) enter3();
-      else enter2();
-    } else {
-      character.state = 1;
-      character.phase = 1;
-      character.consecutive3 = 0;
-      output = 1;
-      sequence = [1];
-    }
-  }
-
-  character.state = output;
-
-  if (skillUsing && output === 2) {
-    // The trigger happened mechanically, but its output and contribution are stored.
-    character.triggers[2] -= 1;
-    character.state = 1;
-    character.phase = 2;
-    character.consecutive3 = 0;
-    character.pending4 = false;
-    character.skill.storedN += 1;
-    character.skill.storedStreak3 = 0;
-    suppressed = '2';
-    output = 1;
-    sequence = [];
-  } else if (skillUsing && output === 3) {
-    character.triggers[3] -= 1;
-    character.pending4 = false;
-    character.consecutive3 = 0;
-    character.skill.storedN += 1;
-    character.skill.storedStreak3 += 1;
-    if (character.skill.storedStreak3 >= values.consecutive3N) {
-      const n = character.skill.storedN;
-      character.state = 4;
-      character.phase = 4;
-      character.area = 'B';
-      character.value = Math.max(character.value, values.bMin);
-      character.marks = { m1: 0, m2: 0, m3: 0 };
-      character.pending4 = false;
-      character.consecutive3 = 0;
-      character.triggers[2] += n;
-      character.triggers[3] += n;
-      character.triggers[4] += 1;
-      character.skill.active = false;
-      character.skill.storedN = 0;
-      character.skill.storedStreak3 = 0;
-      releasedN = n;
-      suppressed = 'none';
-      output = 4;
-      sequence = [];
-      for (let index = 0; index < n; index += 1) sequence.push(2);
-      for (let index = 0; index < n; index += 1) sequence.push(3);
-      sequence.push(4);
-    } else {
-      character.state = 1;
-      character.phase = 3;
-      suppressed = '3';
-      output = 1;
-      sequence = [];
-    }
-  }
-
-  return { output, sequence, suppressed, releasedN };
-}
-
-function processActiveCharacter(character, directive, context) {
-  const { state, config, battleCount, round, warnings } = context;
-  const values = getValues(config);
-
-  character.frozen = false;
-  character.buff5Mode = 'none';
-  applyBuffDirectives(character, directive.buffOps, warnings);
-
-  let skillUsing = false;
-  if (directive.skillEnd) {
-    if (directive.skillUse) warnings.push(warning('SKILL_END_DOMINATES', `${character.name} 同时写了技能使用和结束，结束优先。`));
-    if (character.skill.storedN > 0) warnings.push(warning('SKILL_END_DISCARDS', `${character.name} 在未释放时结束技能，储存的 ${character.skill.storedN} 次触发已丢弃。`));
-    character.skill = emptySkill();
-  } else if (directive.skillUse) {
-    character.skill.active = true;
-    skillUsing = true;
-  } else if (character.skill.active) {
-    warnings.push(warning('SKILL_LAPSED', `${character.name} 的技能处于开启状态但本轮未声明使用，技能中断，未释放的储存已丢弃。`));
-    character.skill = emptySkill();
-  }
-
-  if (directive.artifactEnd) {
-    if (directive.artifactUse) warnings.push(warning('ARTIFACT_CANCEL_DOMINATES', `${character.name} 同时写了神器使用和结束，取消优先，当轮不生效。`));
-    character.artifactActive = false;
-  } else if (directive.artifactUse) {
-    character.artifactActive = true;
-  }
-
-  if (!character.rng || character.rng.seedUsed !== config.seed) {
-    character.rng = createRngState(config, character.name, battleCount, state.nextRngEpoch, round);
-    state.nextRngEpoch += 1;
-  }
-
-  const actionTier = directive.actionTier === null ? 2 : directive.actionTier;
-  const weakHit = directive.weakHit && WEAK_SET.has(directive.weakHit) ? directive.weakHit : 'none';
-  const applied = normalizeAppliedBuffs(character.buffs, character.buff5Mode);
-  const actionFactor = drawFactor(character.rng, 'scale', values.scaleRandomMin, values.scaleRandomMax, values.randomGap);
-  const buffFactors = applied.map(() => drawFactor(character.rng, 'scale', values.scaleRandomMin, values.scaleRandomMax, values.randomGap).value);
-  const totalFactor = drawFactor(character.rng, 'total', values.totalRandomMin, values.totalRandomMax, values.randomGap);
-
-  const calc = computeGain({
-    config,
-    actionTier,
-    s: character.s,
-    k: character.k,
-    buffs: character.buffs,
-    weakHit,
-    buff5Mode: character.buff5Mode,
-    artifactApplied: Boolean(character.artifactActive),
-    actionFactor: actionFactor.value,
-    buffFactors,
-    totalFactor: totalFactor.value,
-  });
-  character.value += calc.gain;
-
-  const machine = advanceMachine(character, calc, config, skillUsing, warnings);
-  character.lastResult = {
-    ...calc,
-    event: 'round',
-    output: machine.output,
-    phase: character.phase,
-    sequence: machine.sequence,
-    suppressed: machine.suppressed,
-    releasedN: machine.releasedN,
-    sEarned: 0,
-  };
-  return {
-    actionFactorAttempts: actionFactor.attempts,
-    totalFactorAttempts: totalFactor.attempts,
-  };
-}
-
-function resetForNewBattle(character, config, battleCount, round, sEarned) {
-  character.s += sEarned;
-  character.k = calculateK(battleCount, config);
-  character.area = 'A';
-  character.state = 1;
-  character.phase = 1;
-  character.value = 0;
-  character.d = getValues(config).retentionStart;
-  character.marks = { m1: 0, m2: 0, m3: 0 };
-  character.consecutive3 = 0;
-  character.pending4 = false;
-  character.triggers = { 2: 0, 3: 0, 4: 0 };
-  character.buffs = [];
-  character.buff5Mode = 'none';
-  character.skill = emptySkill();
-  character.artifactActive = false;
-  character.frozen = false;
-  character.rng = null;
-  character.lastResult = emptyLastResult('battle_end', { output: 1, phase: 1, sEarned });
-}
-
-/**
- * Settle one assistant turn. Pure with respect to its inputs: returns a new state
- * and the global battle counter. No host APIs, timers, or logging live here.
- */
-export function settleRound(stateInput, input, config, globalBattleCount = 0) {
-  const state = cloneJson(stateInput);
-  state.round += 1;
-  const markers = extractMarkers(input?.text ?? '');
-  const plan = planTurn(state, input ?? {}, markers, config, globalBattleCount);
-  const warnings = plan.warnings;
-  let battleCount = globalBattleCount;
-  let event = 'noop';
-  state.roster = plan.roster;
-
-  if (plan.active.size > 0) {
-    event = 'round';
-    for (const character of state.roster) {
-      if (!plan.active.has(character)) {
-        character.frozen = true;
-        character.buff5Mode = 'none';
-        character.lastResult = emptyLastResult('frozen', {
-          output: character.state,
-          phase: character.phase,
-          artifactMultiplier: 100,
-        });
-        continue;
-      }
-      const directive = plan.directives.get(character) || emptyDirective();
-      processActiveCharacter(character, directive, {
-        state,
-        config,
-        battleCount,
-        round: state.round,
-        warnings,
-      });
-    }
-  }
-
-  let battleEnded = false;
-  if (plan.battleEnd) {
-    battleCount += 1;
-    battleEnded = true;
-    for (const character of state.roster) {
-      const earned = character.triggers[2] * getValues(config).sReward2
-        + character.triggers[3] * getValues(config).sReward3
-        + character.triggers[4] * getValues(config).sReward4;
-      resetForNewBattle(character, config, battleCount, state.round, earned);
-    }
-    event = 'battle_end';
-  } else if (event !== 'round') {
-    event = 'noop';
-  }
-
-  state.lastWarnings = warnings;
-  state.lastEvent = event;
-  return {
-    state,
-    battleCount,
-    result: {
-      event,
-      round: state.round,
-      battleCount,
-      warnings,
-      evicted: plan.evicted,
-      fallback: plan.fallback,
-      activeNames: [...plan.active].map((character) => character.name),
-      battleEnded,
-    },
-  };
-}
-
-export { BUFF_SET };

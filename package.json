@@ -1,14 +1,1 @@
-{
-  "name": "tw-numeric-state-engine",
-  "version": "1.0.0",
-  "private": true,
-  "type": "module",
-  "description": "Deterministic integer fixed-point state engine for SillyTavern 1.18.0 as a third-party UI extension.",
-  "scripts": {
-    "test": "node --test --test-isolation=none \"tests/*.test.mjs\"",
-    "validate": "node scripts/validate.mjs"
-  },
-  "engines": {
-    "node": ">=20"
-  }
-}
+{"name":"tw-desire-state-engine","version":"2.0.0","private":true,"type":"module","scripts":{"test":"node --test tests/*.test.mjs"},"engines":{"node":">=20"}}

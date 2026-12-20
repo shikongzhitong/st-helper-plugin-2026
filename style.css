@@ -1,5 +1,282 @@
-/*
- * 情欲递进数值引擎 2.0.0
- * 设置面板使用 ui.js 中的原生内联样式；此文件保留标准的第三方扩展样式入口，
- * 供 SillyTavern 扩展发现与加载器按 manifest.css 正常加载。
- */
+/* Scoped to #tw-nse-settings; uses SillyTavern theme variables with readable fallbacks. */
+#tw-nse-settings.tw-nse-panel {
+  --tw-nse-line: var(--SmartThemeBorderColor, rgba(128, 128, 128, 0.35));
+  --tw-nse-soft: var(--SmartThemeBlurTintColor, rgba(128, 128, 128, 0.12));
+  --tw-nse-text: var(--SmartThemeBodyColor, #e8e6e3);
+  --tw-nse-muted: var(--SmartThemeQuoteColor, #a7a39d);
+  --tw-nse-accent: var(--SmartThemeEmColor, #e6a85c);
+  --tw-nse-ok: #62b88a;
+  --tw-nse-bad: #e27a73;
+  margin: 8px 0;
+  border: 1px solid var(--tw-nse-line);
+  border-radius: 12px;
+  background: var(--tw-nse-soft);
+  color: var(--tw-nse-text);
+  overflow: hidden;
+}
+
+#tw-nse-settings .tw-nse-summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+
+#tw-nse-settings .tw-nse-summary::-webkit-details-marker {
+  display: none;
+}
+
+#tw-nse-settings .tw-nse-summary::after {
+  content: "展开";
+  margin-left: auto;
+  color: var(--tw-nse-muted);
+  font-size: 12px;
+}
+
+#tw-nse-settings[open] > .tw-nse-summary::after {
+  content: "收起";
+}
+
+#tw-nse-settings .tw-nse-mark {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--tw-nse-accent) 55%, transparent);
+  color: var(--tw-nse-accent);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+#tw-nse-settings .tw-nse-summary-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+#tw-nse-settings .tw-nse-summary-copy small {
+  color: var(--tw-nse-muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+#tw-nse-settings .tw-nse-body {
+  padding: 0 12px 12px;
+  border-top: 1px solid var(--tw-nse-line);
+}
+
+#tw-nse-settings .tw-nse-intro,
+#tw-nse-settings .tw-nse-hint {
+  color: var(--tw-nse-muted);
+  font-size: 12px;
+  line-height: 1.6;
+  margin: 10px 0;
+}
+
+#tw-nse-settings .tw-nse-preview {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--tw-nse-line);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--tw-nse-text) 4%, transparent);
+}
+
+#tw-nse-settings .tw-nse-preview-head,
+#tw-nse-settings .tw-nse-slot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+#tw-nse-settings .tw-nse-preview-meta {
+  color: var(--tw-nse-muted);
+  font-size: 12px;
+}
+
+#tw-nse-settings .tw-nse-slot-card {
+  padding: 8px 10px;
+  border-left: 2px solid var(--tw-nse-accent);
+  border-radius: 4px 8px 8px 4px;
+  background: color-mix(in srgb, var(--tw-nse-text) 5%, transparent);
+}
+
+#tw-nse-settings .tw-nse-slot-details {
+  display: grid;
+  gap: 2px;
+  margin-top: 4px;
+  color: var(--tw-nse-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+#tw-nse-settings .tw-nse-pill {
+  flex: 0 0 auto;
+  padding: 1px 8px;
+  border: 1px solid var(--tw-nse-line);
+  border-radius: 999px;
+  color: var(--tw-nse-muted);
+  font-size: 11px;
+}
+
+#tw-nse-settings .tw-nse-pill-active {
+  border-color: color-mix(in srgb, var(--tw-nse-ok) 55%, transparent);
+  color: var(--tw-nse-ok);
+}
+
+#tw-nse-settings .tw-nse-pill-frozen {
+  border-color: color-mix(in srgb, var(--tw-nse-accent) 55%, transparent);
+  color: var(--tw-nse-accent);
+}
+
+#tw-nse-settings .tw-nse-section {
+  margin-top: 14px;
+}
+
+#tw-nse-settings .tw-nse-section h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+#tw-nse-settings .tw-nse-group {
+  margin: 6px 0;
+  border: 1px solid var(--tw-nse-line);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--tw-nse-text) 3%, transparent);
+}
+
+#tw-nse-settings .tw-nse-group > summary {
+  padding: 8px 10px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+#tw-nse-settings .tw-nse-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 8px 10px;
+  padding: 4px 10px 10px;
+}
+
+#tw-nse-settings .tw-nse-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+}
+
+#tw-nse-settings .tw-nse-label {
+  color: var(--tw-nse-text);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+#tw-nse-settings .tw-nse-code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tw-nse-text) 8%, transparent);
+  color: var(--tw-nse-muted);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+}
+
+#tw-nse-settings .tw-nse-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: 1px solid var(--tw-nse-line);
+  border-radius: 7px;
+  background: var(--black30a, rgba(0, 0, 0, 0.25));
+  color: var(--tw-nse-text);
+  font: inherit;
+  font-size: 13px;
+}
+
+#tw-nse-settings .tw-nse-input:focus-visible {
+  outline: 2px solid var(--tw-nse-accent);
+  outline-offset: 1px;
+  border-color: transparent;
+}
+
+#tw-nse-settings .tw-nse-input.tw-nse-invalid {
+  border-color: var(--tw-nse-bad);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--tw-nse-bad) 55%, transparent);
+}
+
+#tw-nse-settings .tw-nse-error {
+  min-height: 0;
+  color: var(--tw-nse-bad);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+#tw-nse-settings .tw-nse-error:empty {
+  display: none;
+}
+
+#tw-nse-settings .tw-nse-seed-field {
+  max-width: 420px;
+}
+
+#tw-nse-settings .tw-nse-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--tw-nse-line);
+}
+
+#tw-nse-settings .tw-nse-reset {
+  flex: 0 0 auto;
+  margin: 0;
+}
+
+#tw-nse-settings .tw-nse-status {
+  flex: 1 1 220px;
+  min-height: 1.4em;
+  color: var(--tw-nse-muted);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#tw-nse-settings .tw-nse-status[data-kind="success"] {
+  color: var(--tw-nse-ok);
+}
+
+#tw-nse-settings .tw-nse-status[data-kind="error"] {
+  color: var(--tw-nse-bad);
+}
+
+@media (max-width: 520px) {
+  #tw-nse-settings .tw-nse-summary-copy small {
+    display: none;
+  }
+
+  #tw-nse-settings .tw-nse-body {
+    padding-inline: 9px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #tw-nse-settings * {
+    scroll-behavior: auto;
+  }
+}

@@ -1,1 +1,13 @@
-{"name":"tw-desire-state-engine","version":"2.0.0","private":true,"type":"module","scripts":{"test":"node --test tests/*.test.mjs"},"engines":{"node":">=20"}}
+{
+  "name": "tw-desire-state-engine",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Desire progression state engine for SillyTavern 1.18.0, rebuilt on the v1 third-party UI extension architecture.",
+  "scripts": {
+    "test": "node --test --test-isolation=none \"tests/*.test.mjs\""
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
